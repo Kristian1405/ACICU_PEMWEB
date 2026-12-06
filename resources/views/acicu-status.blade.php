@@ -46,6 +46,7 @@
             <div class="order-ref-card">
               <span class="order-ref-label">ID Pesanan</span>
               <span class="order-ref-id" id="statusOrderId">-</span>
+              <span class="realtime-pill" id="realtimeStatusIndicator" aria-live="polite"></span>
             </div>
 
             <div class="status-badge-container" id="statusBadgeContainer" aria-live="polite"></div>
@@ -83,6 +84,8 @@
         </div>
       </div>
     </main>
+
+    <div class="status-toast" id="statusToast" role="status" aria-live="polite" hidden></div>
 
     @include('partials.acicu-config')
     <script src="{{ asset('js/script.js') }}"></script>

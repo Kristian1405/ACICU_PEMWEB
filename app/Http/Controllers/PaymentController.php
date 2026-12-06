@@ -8,7 +8,9 @@ use App\Services\MidtransService;
 use App\Services\OwnerNotifier;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
  * PaymentController
@@ -28,6 +30,91 @@ class PaymentController extends Controller
         private readonly FirestoreService $firestore,
         private readonly OwnerNotifier $notifier,
     ) {}
+
+    /**
+     * POST /api/orders
+     * Buat pesanan baru dari halaman checkout. Server menghasilkan order_code
+     * unik yang sulit ditebak, menghitung ulang total dari tabel products,
+     * dan menetapkan status awal "baru".
+     */
+    public function storeOrder(Request $request): JsonResponse
+    {
+        if (! $this->firestore->isConfigured()) {
+            return response()->json(['message' => 'Layanan pemesanan belum dikonfigurasi di server.'], 503);
+        }
+
+        $validated = $request->validate([
+            'items' => ['required', 'array', 'min:1', 'max:30'],
+            'items.*.id' => ['required', 'string', 'max:64'],
+            'items.*.variant' => ['nullable', 'string', 'max:100'],
+            'items.*.qty' => ['required', 'integer', 'min:1', 'max:99'],
+            'recipient' => ['required', 'array'],
+            'recipient.nama' => ['required', 'string', 'min:1', 'max:100'],
+            'recipient.whatsapp' => ['required', 'string', 'regex:/^(0|62|\+62)[0-9\s-]{8,16}$/'],
+            'recipient.alamat' => ['required', 'string', 'min:8', 'max:500'],
+            'recipient.catatan' => ['nullable', 'string', 'max:300'],
+            'delivery' => ['required', 'array'],
+            'delivery.tanggal' => ['required', 'date_format:Y-m-d'],
+            'delivery.slot' => ['required', 'string', 'max:20'],
+        ]);
+
+        try {
+            [$lines, $total] = $this->priceOrder(['items' => $validated['items']]);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        $orderCode = $this->generateOrderCode();
+        $now = now()->toIso8601String();
+        $collection = (string) config('firebase.orders_collection');
+
+        $document = [
+            'orderId' => $orderCode,
+            'items' => array_map(static fn (array $l): array => [
+                'id' => $l['id'],
+                'name' => $l['name'],
+                'variant' => $l['variant'],
+                'price' => $l['price'],
+                'qty' => $l['quantity'],
+            ], $lines),
+            'subtotal' => $total,
+            'ongkir' => 0,
+            'total' => $total,
+            'recipient' => [
+                'nama' => trim((string) $validated['recipient']['nama']),
+                'whatsapp' => trim((string) $validated['recipient']['whatsapp']),
+                'alamat' => trim((string) $validated['recipient']['alamat']),
+                'catatan' => trim((string) ($validated['recipient']['catatan'] ?? '')),
+            ],
+            'delivery' => [
+                'tanggal' => (string) $validated['delivery']['tanggal'],
+                'slot' => (string) $validated['delivery']['slot'],
+            ],
+            'fulfillment' => 'baru',
+            'paymentStatus' => 'menunggu',
+            'fulfillmentUpdatedAt' => $now,
+            'fulfillmentHistory' => [[
+                'status' => 'baru',
+                'at' => $now,
+                'changed_by' => 'customer',
+            ]],
+            'source' => 'web',
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ];
+
+        try {
+            $this->firestore->set($collection, $orderCode, $document);
+        } catch (\Throwable $e) {
+            Log::error('Firestore simpan pesanan baru gagal', ['order_id' => $orderCode, 'error' => $e->getMessage()]);
+
+            return response()->json(['message' => 'Pesanan gagal disimpan. Coba lagi.'], 502);
+        }
+
+        Cache::put("order_stream:{$orderCode}", $now, 3600);
+
+        return response()->json($this->publicOrderPayload($orderCode, $document), 201);
+    }
 
     /**
      * POST /acicu/pembayaran/snap
@@ -185,14 +272,88 @@ class PaymentController extends Controller
         // ID lama berformat PO-1234 mudah ditebak. Untuk pesanan lama itu,
         // cocokkan nomor WhatsApp penerima sebagai bukti kepemilikan.
         // ID acak baru (mis. PO-7F3K9Q2M1Z) tidak memerlukan pemeriksaan ini.
-        if ($this->isLegacyOrderId($order)
-            && ! $this->phoneMatchesOrder($data, $request->header('X-Order-Phone'))) {
+        $phone = $request->header('X-Order-Phone', $request->query('phone'));
+        if ($this->isLegacyOrderId($order) && ! $this->phoneMatchesOrder($data, $phone)) {
             return response()->json(['message' => 'Pesanan tidak ditemukan'], 404);
         }
 
         return response()
             ->json($this->publicOrderPayload($order, $data))
             ->header('Cache-Control', 'no-store, max-age=0');
+    }
+
+    /**
+     * GET /api/orders/{code}/stream
+     * Server-Sent Events (SSE) untuk pembaruan status pesanan secara realtime.
+     * Customer hanya berlangganan pada order_code miliknya.
+     */
+    public function stream(Request $request, string $order): StreamedResponse
+    {
+        if (! preg_match('/^[A-Za-z0-9._-]{1,64}$/', $order) || ! $this->firestore->isConfigured()) {
+            abort(404);
+        }
+
+        $initial = $this->fetchAuthorizedOrder($request, $order);
+        if ($initial === null) {
+            abort(404);
+        }
+
+        return response()->stream(function () use ($order, $initial): void {
+            if (function_exists('ignore_user_abort')) {
+                ignore_user_abort(false);
+            }
+
+            echo "retry: 1500\n\n";
+            $lastVersion = (string) Cache::get("order_stream:{$order}", '');
+            $payload = $this->publicOrderPayload($order, $initial);
+            $lastHash = md5((string) json_encode($payload));
+
+            echo "event: status\n";
+            echo 'data: '.json_encode($payload)."\n\n";
+            @ob_flush();
+            @flush();
+
+            // Windows `php artisan serve` berjalan single-threaded; menahan loop SSE
+            // akan memblokir request PATCH admin. Tutup segera agar EventSource
+            // reconnect tiap 1.5 detik tanpa memblokir server.
+            if (PHP_SAPI === 'cli-server' && PHP_OS_FAMILY === 'Windows') {
+                return;
+            }
+
+            $startedAt = time();
+            $lastKeepalive = $startedAt;
+
+            while (! connection_aborted() && (time() - $startedAt) < 20) {
+                usleep(500_000);
+
+                $currentVersion = (string) Cache::get("order_stream:{$order}", '');
+                if ($currentVersion !== '' && $currentVersion !== $lastVersion) {
+                    $lastVersion = $currentVersion;
+                    $fresh = $this->firestore->get((string) config('firebase.orders_collection'), $order);
+                    if (is_array($fresh)) {
+                        $nextPayload = $this->publicOrderPayload($order, $fresh);
+                        $nextHash = md5((string) json_encode($nextPayload));
+                        if ($nextHash !== $lastHash) {
+                            $lastHash = $nextHash;
+                            echo "event: status\n";
+                            echo 'data: '.json_encode($nextPayload)."\n\n";
+                            @ob_flush();
+                            @flush();
+                        }
+                    }
+                } elseif ((time() - $lastKeepalive) >= 10) {
+                    $lastKeepalive = time();
+                    echo ": keepalive\n\n";
+                    @ob_flush();
+                    @flush();
+                }
+            }
+        }, 200, [
+            'Content-Type' => 'text/event-stream',
+            'Cache-Control' => 'no-cache, no-store, must-revalidate',
+            'X-Accel-Buffering' => 'no',
+            'Connection' => 'keep-alive',
+        ]);
     }
 
     /**
@@ -230,6 +391,43 @@ class PaymentController extends Controller
      * ============================================================== */
 
     /**
+     * Ambil dokumen pesanan jika format valid dan lolos verifikasi kepemilikan.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function fetchAuthorizedOrder(Request $request, string $order): ?array
+    {
+        $data = $this->firestore->get((string) config('firebase.orders_collection'), $order);
+        if (! $data) {
+            return null;
+        }
+
+        // ID lama berformat PO-1234 mudah ditebak; wajib cocokkan nomor WhatsApp.
+        $phone = $request->header('X-Order-Phone', $request->query('phone'));
+        if ($this->isLegacyOrderId($order) && ! $this->phoneMatchesOrder($data, $phone)) {
+            return null;
+        }
+
+        return $data;
+    }
+
+    /**
+     * Generate order_code unik yang sulit ditebak (PO-XXXXXXXXXX).
+     */
+    private function generateOrderCode(): string
+    {
+        $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        $len = strlen($alphabet);
+        $code = '';
+
+        for ($i = 0; $i < 10; $i++) {
+            $code .= $alphabet[random_int(0, $len - 1)];
+        }
+
+        return 'PO-'.$code;
+    }
+
+    /**
      * Bentuk data pesanan yang aman ditampilkan ke customer.
      *
      * @param  array<string, mixed>  $data
@@ -242,9 +440,14 @@ class PaymentController extends Controller
         $payment = is_array($data['payment'] ?? null) ? $data['payment'] : [];
         $items = is_array($data['items'] ?? null) ? $data['items'] : [];
         $images = $this->itemImages($items);
+        $fulfillment = (string) ($data['fulfillment'] ?? 'baru');
+        $paymentStatus = (string) ($data['paymentStatus'] ?? 'menunggu');
 
         return [
             'order_id' => $order,
+            'order_code' => $order,
+            'status' => $fulfillment,
+            'payment_status' => $paymentStatus === 'berhasil' ? 'lunas' : ($paymentStatus === 'menunggu' ? 'menunggu_pembayaran' : $paymentStatus),
             'items' => array_values(array_map(static function (mixed $item) use ($images): array {
                 $item = is_array($item) ? $item : [];
                 $slug = (string) ($item['id'] ?? '');
@@ -271,12 +474,13 @@ class PaymentController extends Controller
                 'tanggal' => (string) ($delivery['tanggal'] ?? ''),
                 'slot' => (string) ($delivery['slot'] ?? ''),
             ],
-            'paymentStatus' => (string) ($data['paymentStatus'] ?? 'menunggu'),
-            'fulfillment' => (string) ($data['fulfillment'] ?? 'baru'),
+            'paymentStatus' => $paymentStatus,
+            'fulfillment' => $fulfillment,
             'createdAt' => $this->stringOrNull($data['createdAt'] ?? $data['orderedAt'] ?? null),
             'updatedAt' => $this->stringOrNull($data['_updatedAt'] ?? $data['updatedAt'] ?? null),
             'fulfillmentUpdatedAt' => $this->stringOrNull($data['fulfillmentUpdatedAt'] ?? null),
             'paidAt' => $this->stringOrNull($payment['paidAt'] ?? null),
+            'history' => is_array($data['fulfillmentHistory'] ?? null) ? array_values($data['fulfillmentHistory']) : [],
             'timeline' => $this->buildOrderTimeline($data),
         ];
     }
@@ -714,6 +918,7 @@ class PaymentController extends Controller
                 $orderId,
                 $data
             );
+            Cache::put("order_stream:{$orderId}", now()->toIso8601String(), 3600);
         } catch (\Throwable $e) {
             Log::error('Firestore sync gagal', [
                 'order_id' => $orderId,

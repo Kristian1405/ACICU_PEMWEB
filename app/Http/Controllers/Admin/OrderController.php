@@ -8,6 +8,7 @@ use Illuminate\Contracts\View\View;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Validation\Rule;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
@@ -54,40 +55,53 @@ class OrderController extends Controller
 
     /**
      * POST /admin/pesanan/{order}/status
+     * PATCH /api/orders/{code}/status
      * Ubah tahap pengerjaan pesanan (terpisah dari status pembayaran).
      */
-    public function updateStatus(Request $request, string $order): RedirectResponse
+    public function updateStatus(Request $request, string $order): RedirectResponse|JsonResponse
     {
         abort_unless(preg_match('/^[A-Za-z0-9._-]{1,64}$/', $order) === 1, 404);
 
+        $wantsJson = $request->expectsJson() || $request->is('api/*');
+        $rawStatus = $request->input('status', $request->input('fulfillment'));
+        $request->merge(['_status' => $rawStatus]);
+
         $data = $request->validate([
-            'fulfillment' => ['required', Rule::in(self::FULFILLMENT)],
+            '_status' => ['required', 'string', Rule::in(self::FULFILLMENT)],
         ]);
+        $newStatus = (string) $data['_status'];
 
         $collection = (string) config('firebase.orders_collection');
 
         try {
             $existing = $this->firestore->get($collection, $order);
-            abort_if($existing === null, 404);
+            if ($existing === null) {
+                return $wantsJson
+                    ? response()->json(['message' => 'Pesanan tidak ditemukan.'], 404)
+                    : abort(404);
+            }
 
             $previous = (string) ($existing['fulfillment'] ?? 'baru');
-            $changed = $previous !== $data['fulfillment'];
+            $changed = $previous !== $newStatus;
             $now = now()->toIso8601String();
+            $changedBy = (string) ($request->user()?->email ?? $request->user()?->name ?? 'admin');
 
             $payload = [
-                'fulfillment' => $data['fulfillment'],
+                'fulfillment' => $newStatus,
                 'updatedAt' => $now,
             ];
 
             // Simpan riwayat perubahan agar timeline customer memakai waktu
             // yang benar-benar terjadi (bukan jadwal yang dikarang).
+            $history = is_array($existing['fulfillmentHistory'] ?? null)
+                ? $existing['fulfillmentHistory']
+                : [];
+
             if ($changed) {
-                $history = is_array($existing['fulfillmentHistory'] ?? null)
-                    ? $existing['fulfillmentHistory']
-                    : [];
                 $history[] = [
-                    'status' => $data['fulfillment'],
+                    'status' => $newStatus,
                     'at' => $now,
+                    'changed_by' => $changedBy,
                 ];
 
                 $payload['fulfillmentUpdatedAt'] = $now;
@@ -95,10 +109,25 @@ class OrderController extends Controller
             }
 
             $this->firestore->update($collection, $order, $payload);
+            Cache::put("order_stream:{$order}", $now, 3600);
         } catch (HttpException $e) {
             throw $e;
         } catch (\Throwable $e) {
+            if ($wantsJson) {
+                return response()->json(['message' => 'Gagal mengubah status: '.$e->getMessage()], 500);
+            }
+
             return back()->with('error', 'Gagal mengubah status: '.$e->getMessage());
+        }
+
+        if ($wantsJson) {
+            return response()->json([
+                'ok' => true,
+                'order_code' => $order,
+                'status' => $newStatus,
+                'updated_at' => $payload['updatedAt'],
+                'history' => $payload['fulfillmentHistory'] ?? $history,
+            ]);
         }
 
         return back()->with('status', "Status pesanan {$order} diperbarui.");

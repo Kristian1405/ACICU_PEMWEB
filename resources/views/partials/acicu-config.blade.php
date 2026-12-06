@@ -17,6 +17,9 @@
       snapToken: @json(route('acicu.payment.snap')),
       verify: @json(route('acicu.payment.verify')),
       status: @json(route('acicu.status.check', ['order' => '__ORDER_ID__'])),
+      ordersCreate: @json(route('api.orders.store')),
+      orderDetail: @json(route('api.orders.show', ['order' => '__ORDER_ID__'])),
+      orderStream: @json(route('api.orders.stream', ['order' => '__ORDER_ID__'])),
     },
   };
 </script>

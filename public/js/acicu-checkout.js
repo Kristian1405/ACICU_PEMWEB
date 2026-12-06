@@ -513,27 +513,23 @@
           resultEl.innerHTML =
             '<div class="result-box success">' +
             '<i class="fa-solid fa-circle-check"></i>' +
-            "<h3>" + (live ? "Pembayaran Berhasil" : "Simulasi Pembayaran Berhasil") + "</h3>" +
-            "<p>" +
-            (live
-              ? "Status pembayaran akan diverifikasi otomatis oleh Midtrans."
-              : "Ini hanya simulasi frontend. Status disimpan di browser, bukan server.") +
-            "</p>" +
-            '<a href="/acicu/status" class="btn-submit" style="display:block;text-align:center;text-decoration:none;margin-top:12px;">Lihat Status Pesanan</a>' +
+            "<h3>Pembayaran Berhasil</h3>" +
+            "<p>Status pembayaran akan diverifikasi otomatis oleh sistem.</p>" +
+            '<a href="/acicu/status?order=' + encodeURIComponent(order.id) + '" class="btn-submit" style="display:block;text-align:center;text-decoration:none;margin-top:12px;">Lihat Status Pesanan</a>' +
             "</div>";
         } else if (status === "menunggu") {
           resultEl.innerHTML =
             '<div class="result-box pending">' +
             '<i class="fa-solid fa-clock"></i>' +
             "<h3>Menunggu Pembayaran</h3>" +
-            "<p>Selesaikan pembayaran QRIS. Status diperbarui otomatis setelah pembayaran diterima Midtrans.</p>" +
-            '<a href="/acicu/status" class="btn-submit" style="display:block;text-align:center;text-decoration:none;margin-top:12px;">Lihat Status Pesanan</a>' +
+            "<p>Selesaikan pembayaran QRIS. Status diperbarui otomatis setelah pembayaran diterima.</p>" +
+            '<a href="/acicu/status?order=' + encodeURIComponent(order.id) + '" class="btn-submit" style="display:block;text-align:center;text-decoration:none;margin-top:12px;">Lihat Status Pesanan</a>' +
             "</div>";
         } else {
           resultEl.innerHTML =
             '<div class="result-box failed">' +
             '<i class="fa-solid fa-circle-xmark"></i>' +
-            "<h3>" + (live ? "Pembayaran Gagal / Dibatalkan" : "Simulasi Pembayaran Gagal / Dibatalkan") + "</h3>" +
+            "<h3>Pembayaran Gagal / Dibatalkan</h3>" +
             "<p>" + (message ? String(message) : "Pesanan tidak diproses. Kamu bisa mencoba lagi dari formulir.") + "</p>" +
             '<a href="/acicu/pre-order" class="btn-back" style="display:block;text-align:center;text-decoration:none;margin-top:12px;">Coba Lagi</a>' +
             "</div>";
@@ -554,15 +550,17 @@
 
   /* ---------- Status page ---------- */
   const FULFILLMENT_META = {
-    baru: { label: "Menunggu Diproses", cls: "pending", icon: "fa-clock" },
+    baru: { label: "Pesanan Diterima", cls: "pending", icon: "fa-clock" },
     diproses: { label: "Sedang Diproses", cls: "info", icon: "fa-utensils" },
     dikirim: { label: "Sedang Dikirim", cls: "info", icon: "fa-truck-fast" },
-    selesai: { label: "Pesanan Selesai", cls: "success", icon: "fa-circle-check" },
-    dibatalkan: { label: "Pesanan Dibatalkan", cls: "failed", icon: "fa-circle-xmark" },
+    selesai: { label: "Selesai", cls: "success", icon: "fa-circle-check" },
+    dibatalkan: { label: "Dibatalkan", cls: "failed", icon: "fa-circle-xmark" },
   };
 
   const PAYMENT_META = {
     menunggu: { label: "Menunggu Pembayaran", cls: "pending", icon: "fa-clock" },
+    menunggu_pembayaran: { label: "Menunggu Pembayaran", cls: "pending", icon: "fa-clock" },
+    lunas: { label: "Pembayaran Berhasil", cls: "success", icon: "fa-circle-check" },
     berhasil: { label: "Pembayaran Berhasil", cls: "success", icon: "fa-circle-check" },
     gagal: { label: "Pembayaran Gagal", cls: "failed", icon: "fa-circle-xmark" },
     refund: { label: "Pembayaran Dikembalikan", cls: "info", icon: "fa-rotate-left" },
@@ -615,6 +613,19 @@
       '<i class="fa-solid ' + meta.icon + '"></i> ' + escapeHtml(meta.label) +
       "</div>"
     );
+  }
+
+  function showStatusToast(message) {
+    const el = document.getElementById("statusToast");
+    if (!el) return;
+    el.textContent = message;
+    el.hidden = false;
+    el.classList.add("show");
+    window.clearTimeout(showStatusToast._timer);
+    showStatusToast._timer = window.setTimeout(function () {
+      el.classList.remove("show");
+      el.hidden = true;
+    }, 3200);
   }
 
   function timelineRowState(step) {
@@ -803,7 +814,7 @@
   function initStatus() {
     const cfg = window.ACICU_CONFIG || {};
     const params = new URLSearchParams(window.location.search);
-    const queryId = (params.get("order") || "").trim();
+    const queryId = (params.get("order") || params.get("code") || "").trim();
     const saved = Order.current();
     const orderId = queryId || (saved && saved.id ? String(saved.id) : "");
     const savedPhone =
@@ -829,8 +840,6 @@
       return;
     }
 
-    /* Simpan ID pesanan pada URL agar halaman tetap bisa dimuat ulang
-       walau penyimpanan browser dibersihkan. */
     if (!queryId && window.history && typeof window.history.replaceState === "function") {
       const shareUrl = new URL(window.location.href);
       shareUrl.searchParams.set("order", orderId);
@@ -845,8 +854,30 @@
       cfg.endpoints && cfg.endpoints.status
         ? cfg.endpoints.status.replace("__ORDER_ID__", encodeURIComponent(orderId))
         : "/acicu/status/" + encodeURIComponent(orderId);
+    const streamUrl =
+      cfg.endpoints && cfg.endpoints.orderStream
+        ? cfg.endpoints.orderStream.replace("__ORDER_ID__", encodeURIComponent(orderId))
+        : "/api/orders/" + encodeURIComponent(orderId) + "/stream";
 
     let hasRendered = false;
+    let lastStatusKey = "";
+
+    function statusKey(data) {
+      return String((data && data.fulfillment) || "") + "|" + String((data && data.paymentStatus) || "");
+    }
+
+    function applyPayload(data, opts) {
+      const next = data || {};
+      const nextKey = statusKey(next);
+      const changed = hasRendered && lastStatusKey && nextKey !== lastStatusKey;
+      renderStatus(next);
+      hasRendered = true;
+      lastStatusKey = nextKey;
+      if (changed && opts && opts.notify) {
+        const meta = FULFILLMENT_META[next.fulfillment] || FULFILLMENT_META.baru;
+        showStatusToast("Status pesanan diperbarui: " + meta.label);
+      }
+    }
 
     function load(isInitial) {
       if (!isInitial && document.hidden) return;
@@ -854,58 +885,61 @@
       const headers = { Accept: "application/json" };
       if (savedPhone) headers["X-Order-Phone"] = savedPhone;
 
-      fetch(statusUrl, {
-        headers: headers,
-        cache: "no-store",
-      })
+      fetch(statusUrl, { headers: headers, cache: "no-store" })
         .then(function (response) {
-          return response
-            .json()
-            .catch(function () {
-              return {};
-            })
-            .then(function (data) {
-              return { response: response, data: data };
-            });
+          return response.json().catch(function () { return {}; }).then(function (data) {
+            return { response: response, data: data };
+          });
         })
         .then(function (result) {
           if (!result.response.ok) {
-            const error = new Error(
-              (result.data && result.data.message) || "Gagal memuat status pesanan."
-            );
+            const error = new Error((result.data && result.data.message) || "Gagal memuat status pesanan.");
             error.status = result.response.status;
             throw error;
           }
-
-          renderStatus(result.data || {});
-          hasRendered = true;
+          applyPayload(result.data || {}, { notify: !isInitial });
         })
         .catch(function (error) {
-          /* Saat polling, pertahankan data terakhir bila gangguan sementara. */
-          if (!hasRendered) {
-            renderStatusError(orderId, error);
-          }
+          if (!hasRendered) renderStatusError(orderId, error);
         });
     }
 
     load(true);
 
-    /* Sinkronisasi berkala dengan status yang disimpan admin. */
-    const timer = window.setInterval(function () {
-      load(false);
-    }, 15000);
+    // Realtime utama: SSE (server kirim event saat status berubah).
+    let es = null;
+    const rtIndicator = document.getElementById("realtimeStatusIndicator");
+    function setRt(text) { if (rtIndicator) rtIndicator.textContent = text; }
+    function startStream() {
+      if (es || typeof window.EventSource === "undefined") return;
+      const url = new URL(streamUrl, window.location.origin);
+      if (savedPhone) url.searchParams.set("phone", savedPhone);
+      es = new EventSource(url.toString());
+      es.onopen = function () { setRt("• realtime aktif"); };
+      es.addEventListener("status", function (evt) {
+        try {
+          applyPayload(JSON.parse(evt.data || "{}"), { notify: true });
+          setRt("• realtime aktif");
+        } catch (e) { /* abaikan payload rusak */ }
+      });
+      es.onerror = function () {
+        setRt("• menyambung ulang...");
+        // EventSource reconnect otomatis; fetch fallback juga tetap jalan.
+      };
+    }
+    startStream();
+
+    // Fallback sinkronisasi berkala (juga menutup celah saat SSE reconnect).
+    const timer = window.setInterval(function () { load(false); }, 15000);
 
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden) load(false);
     });
 
-    window.addEventListener(
-      "pagehide",
-      function () {
-        window.clearInterval(timer);
-      },
-      { once: true }
-    );
+    window.addEventListener("pagehide", function () {
+      window.clearInterval(timer);
+      if (es) { try { es.close(); } catch (e) {} es = null; }
+    }, { once: true });
   }
 
   function renderItemsHtml(items) {

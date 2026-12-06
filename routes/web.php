@@ -47,6 +47,26 @@ Route::post('/midtrans/notification', [PaymentController::class, 'notification']
 
 /*
 |--------------------------------------------------------------------------
+| API Pesanan & Status Realtime
+|--------------------------------------------------------------------------
+*/
+Route::prefix('api')->group(function () {
+    Route::post('/orders', [PaymentController::class, 'storeOrder'])
+        ->middleware('throttle:30,1')
+        ->name('api.orders.store');
+    Route::get('/orders/{order}', [PaymentController::class, 'status'])
+        ->middleware('throttle:120,1')
+        ->name('api.orders.show');
+    Route::get('/orders/{order}/stream', [PaymentController::class, 'stream'])
+        ->middleware('throttle:120,1')
+        ->name('api.orders.stream');
+    Route::patch('/orders/{order}/status', [OrderController::class, 'updateStatus'])
+        ->middleware(['auth', 'admin'])
+        ->name('api.orders.status');
+});
+
+/*
+|--------------------------------------------------------------------------
 | Portal Admin ACICU
 |--------------------------------------------------------------------------
 | Login memakai guard session Laravel (model User). Halaman admin

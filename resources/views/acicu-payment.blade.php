@@ -4,7 +4,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>{{ $midtransReady ? 'Pembayaran QRIS' : 'Simulasi Pembayaran' }} - ACICU</title>
+    <title>{{ $midtransReady ? 'Pembayaran QRIS' : 'Pembayaran Pesanan' }} - ACICU</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -46,8 +46,8 @@
             <i class="fa-solid fa-qrcode"></i>
             PEMBAYARAN QRIS MIDTRANS &mdash; {{ config('midtrans.is_production') ? 'MODE PRODUKSI' : 'MODE SANDBOX' }}
           @else
-            <i class="fa-solid fa-flask"></i>
-            SIMULASI PEMBAYARAN &mdash; BELUM TERHUBUNG KE PAYMENT GATEWAY
+            <i class="fa-solid fa-receipt"></i>
+            KONFIRMASI PEMBAYARAN PESANAN
           @endif
         </div>
 
@@ -56,7 +56,7 @@
         <div class="payment-grid">
           <section class="payment-info-section">
             <div class="order-ref-card">
-              <span class="order-ref-label">{{ $midtransReady ? 'ID Pesanan' : 'ID Pesanan (Simulasi)' }}</span>
+              <span class="order-ref-label">ID Pesanan</span>
               <span class="order-ref-id" id="payOrderId">-</span>
             </div>
 
@@ -100,24 +100,24 @@
                 </button>
               </div>
             @else
-              <h2><i class="fa-solid fa-credit-card"></i> Metode Pembayaran (Simulasi)</h2>
+              <h2><i class="fa-solid fa-credit-card"></i> Metode Pembayaran</h2>
               <div class="payment-methods">
                 <label class="payment-method selected">
                   <input type="radio" name="payMethod" value="transfer" checked />
                   <i class="fa-solid fa-building-columns"></i>
-                  <span>Transfer Bank (Simulasi)</span>
+                  <span>Transfer Bank</span>
                 </label>
                 <label class="payment-method">
                   <input type="radio" name="payMethod" value="ewallet" />
                   <i class="fa-solid fa-wallet"></i>
-                  <span>E-Wallet (Simulasi)</span>
+                  <span>E-Wallet</span>
                 </label>
               </div>
 
               <p class="sim-note">
                 <i class="fa-solid fa-circle-info"></i>
-                Ini simulasi frontend. Tidak ada transaksi keuangan nyata yang terjadi.
-                Tombol di bawah hanya mengubah status simulasi untuk demonstrasi.
+                Pesanan Anda telah tercatat di server. Silakan lanjutkan ke halaman
+                status pesanan untuk memantau proses dari dapur.
               </p>
 
               <div class="payment-status" id="paymentStatus">
@@ -127,10 +127,7 @@
 
               <div class="payment-actions" id="paymentActions">
                 <button class="btn-pay-success" id="btnPaySuccess">
-                  <i class="fa-solid fa-check"></i> Simulasi: Bayar Berhasil
-                </button>
-                <button class="btn-pay-fail" id="btnPayFail">
-                  <i class="fa-solid fa-xmark"></i> Simulasi: Gagal / Batal
+                  <i class="fa-solid fa-check"></i> Konfirmasi &amp; Lihat Status
                 </button>
               </div>
             @endif

@@ -134,20 +134,26 @@
                   if (str_starts_with($wa, '0')) { $wa = '62'.substr($wa, 1); }
                   $fulfillment = $order['fulfillment'] ?? 'baru';
                 @endphp
-                <form method="POST" action="{{ route('admin.orders.status', ['order' => $orderId]) }}" style="display:flex;gap:6px;align-items:center;">
-                  @csrf
-                  <select name="fulfillment" aria-label="Tahap pesanan {{ $orderId }}" onchange="this.form.submit()">
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <select
+                    name="fulfillment"
+                    aria-label="Tahap pesanan {{ $orderId }}"
+                    data-status-select
+                    data-order="{{ $orderId }}"
+                    data-prev="{{ $fulfillment }}"
+                  >
                     @foreach (['baru' => 'Baru', 'diproses' => 'Diproses', 'dikirim' => 'Dikirim', 'selesai' => 'Selesai', 'dibatalkan' => 'Dibatalkan'] as $value => $label)
                       <option value="{{ $value }}" @selected($fulfillment === $value)>{{ $label }}</option>
                     @endforeach
                   </select>
+                  <small data-status-msg="{{ $orderId }}" style="font-size:12px;color:#888;"></small>
                   @if ($wa !== '')
                     <a class="admin-icon-btn" title="Chat pelanggan via WhatsApp" target="_blank" rel="noopener"
                        href="https://wa.me/{{ $wa }}?text={{ rawurlencode('Halo kak '.($recipient['nama'] ?? '').', pesanan ACICU '.$orderId.' ') }}">
                       <i class="fa-brands fa-whatsapp"></i>
                     </a>
                   @endif
-                </form>
+                </div>
               </td>
             </tr>
           @empty
@@ -187,4 +193,47 @@
     <i class="fa-solid fa-circle-info"></i>
     Status pembayaran diperbarui otomatis oleh Midtrans. Tahap pesanan (Baru/Diproses/Dikirim/Selesai) diubah dari kolom Aksi.
   </p>
+
+  <script>
+    (function () {
+      var token = document.querySelector('meta[name="csrf-token"]');
+      var csrf = token ? token.getAttribute('content') : '';
+      document.querySelectorAll('[data-status-select]').forEach(function (select) {
+        select.addEventListener('change', function () {
+          var order = select.getAttribute('data-order');
+          var prev = select.getAttribute('data-prev') || 'baru';
+          var next = select.value;
+          var msg = document.querySelector('[data-status-msg="' + order + '"]');
+          select.disabled = true;
+          if (msg) { msg.textContent = 'Menyimpan...'; msg.style.color = '#888'; }
+          fetch('/api/orders/' + encodeURIComponent(order) + '/status', {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+              'X-CSRF-TOKEN': csrf,
+              'X-Requested-With': 'XMLHttpRequest'
+            },
+            credentials: 'same-origin',
+            body: JSON.stringify({ status: next })
+          })
+          .then(function (res) {
+            return res.json().catch(function () { return {}; }).then(function (data) {
+              return { ok: res.ok, data: data };
+            });
+          })
+          .then(function (result) {
+            if (!result.ok) throw new Error((result.data && result.data.message) || 'Gagal menyimpan status.');
+            select.setAttribute('data-prev', next);
+            if (msg) { msg.textContent = 'Tersimpan'; msg.style.color = '#1e8449'; setTimeout(function(){ msg.textContent=''; }, 1500); }
+          })
+          .catch(function (err) {
+            select.value = prev; // rollback
+            if (msg) { msg.textContent = err.message || 'Gagal'; msg.style.color = '#c0392b'; }
+          })
+          .finally(function () { select.disabled = false; });
+        });
+      });
+    })();
+  </script>
 @endsection
