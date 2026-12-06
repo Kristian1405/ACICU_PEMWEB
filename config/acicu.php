@@ -16,7 +16,6 @@ return [
     'telegram_bot_token' => env('ACICU_TELEGRAM_BOT_TOKEN'),
     'telegram_chat_id' => env('ACICU_TELEGRAM_CHAT_ID'),
 
-
     /*
     | OPSIONAL. Bila diisi, hanya email di daftar ini yang boleh membuka /admin
     | (pisahkan koma). Kosong = semua akun yang login boleh (perilaku lama).

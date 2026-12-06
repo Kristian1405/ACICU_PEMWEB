@@ -16,7 +16,7 @@ Route::get('/', function () {
     return view('acicu', [
         'products' => Product::active()->ordered()->get(),
     ]);
-})->name('acicu');
+})->name('home');
 
 Route::get('/acicu/pre-order', function () {
     return view('acicu-preorder');

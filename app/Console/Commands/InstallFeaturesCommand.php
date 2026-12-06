@@ -40,9 +40,13 @@ class InstallFeaturesCommand extends Command
         /** @var Script $script */
         $script = require base_path('chisel.php');
 
-        $providedAnswers = $this->option('answers') === null
-            ? []
-            : json_decode((string) $this->option('answers'), true, 512, JSON_THROW_ON_ERROR);
+        $answersOption = $this->option('answers');
+        $providedAnswers = [];
+
+        if (is_string($answersOption) && $answersOption !== '') {
+            $decodedAnswers = json_decode($answersOption, true, 512, JSON_THROW_ON_ERROR);
+            $providedAnswers = is_array($decodedAnswers) ? $decodedAnswers : [];
+        }
 
         $answers = $script
             ->collectAnswers()

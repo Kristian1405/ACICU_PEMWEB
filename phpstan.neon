@@ -10,4 +10,10 @@ parameters:
         - database/
         - routes/
 
+    # Controller lama dari starter kit yang tidak terdaftar di route dan
+    # view-nya tidak ada. Tidak dipakai aplikasi ACICU; dikecualikan agar
+    # analisis statis fokus ke kode yang benar-benar berjalan.
+    excludePaths:
+        - app/Http/Controllers/Admin/ContentController.php
+
     level: 7
