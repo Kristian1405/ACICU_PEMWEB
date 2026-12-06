@@ -39,23 +39,18 @@
 
     <main class="checkout-page">
       <div class="checkout-container status-container">
-        <div class="sim-banner">
-          <i class="fa-solid fa-flask"></i>
-          DATA SIMULASI &mdash; Tersimpan di browser, bukan server
-        </div>
-
         <h1 class="checkout-title">Status Pesanan</h1>
 
         <div class="status-grid">
           <section class="status-main">
             <div class="order-ref-card">
-              <span class="order-ref-label">ID Pesanan (Simulasi)</span>
+              <span class="order-ref-label">ID Pesanan</span>
               <span class="order-ref-id" id="statusOrderId">-</span>
             </div>
 
-            <div class="status-badge-container" id="statusBadgeContainer"></div>
+            <div class="status-badge-container" id="statusBadgeContainer" aria-live="polite"></div>
 
-            <div class="status-timeline" id="statusTimeline"></div>
+            <div class="status-timeline" id="statusTimeline" aria-live="polite"></div>
           </section>
 
           <section class="status-detail">

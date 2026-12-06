@@ -773,6 +773,9 @@
 
 .status-badge-container {
   margin-bottom: 24px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .status-badge {
@@ -798,6 +801,45 @@
 .status-badge.failed {
   background: #fdedec;
   color: #c0392b;
+}
+
+.status-badge.info {
+  background: #fdf2f4;
+  color: var(--acicu-pink);
+}
+
+.status-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+  padding: 28px 18px;
+  background: #fdf2f4;
+  border: 1px dashed var(--acicu-pink);
+  border-radius: 14px;
+  color: #666;
+}
+
+.status-empty i {
+  font-size: 1.8rem;
+  color: var(--acicu-pink);
+}
+
+.status-empty strong {
+  color: #222;
+}
+
+.status-empty span {
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.status-empty a {
+  margin-top: 8px;
+  color: var(--acicu-pink);
+  font-weight: 700;
+  text-decoration: none;
 }
 
 .status-timeline h3 {
@@ -857,6 +899,28 @@
 
 .timeline-content span {
   font-size: 0.85rem;
+  color: #666;
+}
+
+.timeline-row--pending .timeline-dot {
+  background: #e9ecef;
+  color: #adb5bd;
+}
+
+.timeline-row--next .timeline-dot {
+  background: #fff;
+  color: var(--acicu-pink);
+  border: 2px solid var(--acicu-pink);
+  box-sizing: border-box;
+}
+
+.timeline-row--failed .timeline-dot {
+  background: #c0392b;
+  color: #fff;
+}
+
+.timeline-row--pending .timeline-content strong,
+.timeline-row--next .timeline-content strong {
   color: #666;
 }
 

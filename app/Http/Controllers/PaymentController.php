@@ -155,25 +155,44 @@ class PaymentController extends Controller
 
     /**
      * GET /acicu/status/{order}
-     * (Opsional) Baca status pesanan langsung dari Firestore.
+     * Baca detail pesanan dari Firestore untuk halaman Status Pesanan customer.
+     *
+     * Endpoint hanya mengembalikan satu dokumen berdasarkan ID pesanan dan
+     * tidak pernah mengembalikan daftar pesanan. Data sensitif internal
+     * (token Snap, ID transaksi, dsb.) tidak disertakan.
      */
-    public function status(string $order): JsonResponse
+    public function status(Request $request, string $order): JsonResponse
     {
         if (! preg_match('/^[A-Za-z0-9._-]{1,64}$/', $order) || ! $this->firestore->isConfigured()) {
             return response()->json(['message' => 'Pesanan tidak ditemukan'], 404);
         }
 
-        $data = $this->firestore->get(config('firebase.orders_collection'), $order);
+        try {
+            $data = $this->firestore->get((string) config('firebase.orders_collection'), $order);
+        } catch (\Throwable $e) {
+            Log::error('Firestore baca status pesanan gagal', [
+                'order_id' => $order,
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json(['message' => 'Status pesanan gagal dimuat. Coba lagi.'], 502);
+        }
 
         if (! $data) {
             return response()->json(['message' => 'Pesanan tidak ditemukan'], 404);
         }
 
-        return response()->json([
-            'order_id' => $order,
-            'paymentStatus' => $data['paymentStatus'] ?? 'menunggu',
-            'fulfillment' => $data['fulfillment'] ?? 'baru',
-        ]);
+        // ID lama berformat PO-1234 mudah ditebak. Untuk pesanan lama itu,
+        // cocokkan nomor WhatsApp penerima sebagai bukti kepemilikan.
+        // ID acak baru (mis. PO-7F3K9Q2M1Z) tidak memerlukan pemeriksaan ini.
+        if ($this->isLegacyOrderId($order)
+            && ! $this->phoneMatchesOrder($data, $request->header('X-Order-Phone'))) {
+            return response()->json(['message' => 'Pesanan tidak ditemukan'], 404);
+        }
+
+        return response()
+            ->json($this->publicOrderPayload($order, $data))
+            ->header('Cache-Control', 'no-store, max-age=0');
     }
 
     /**
@@ -209,6 +228,273 @@ class PaymentController extends Controller
     /* ==============================================================
      |  Helpers
      * ============================================================== */
+
+    /**
+     * Bentuk data pesanan yang aman ditampilkan ke customer.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    private function publicOrderPayload(string $order, array $data): array
+    {
+        $recipient = is_array($data['recipient'] ?? null) ? $data['recipient'] : [];
+        $delivery = is_array($data['delivery'] ?? null) ? $data['delivery'] : [];
+        $payment = is_array($data['payment'] ?? null) ? $data['payment'] : [];
+        $items = is_array($data['items'] ?? null) ? $data['items'] : [];
+        $images = $this->itemImages($items);
+
+        return [
+            'order_id' => $order,
+            'items' => array_values(array_map(static function (mixed $item) use ($images): array {
+                $item = is_array($item) ? $item : [];
+                $slug = (string) ($item['id'] ?? '');
+
+                return [
+                    'id' => $slug,
+                    'name' => (string) ($item['name'] ?? ''),
+                    'variant' => (string) ($item['variant'] ?? ''),
+                    'price' => (int) ($item['price'] ?? 0),
+                    'qty' => (int) ($item['qty'] ?? 0),
+                    'image' => $images[$slug] ?? '',
+                ];
+            }, $items)),
+            'subtotal' => (int) ($data['subtotal'] ?? 0),
+            'ongkir' => (int) ($data['ongkir'] ?? 0),
+            'total' => (int) ($data['total'] ?? 0),
+            'recipient' => [
+                'nama' => (string) ($recipient['nama'] ?? ''),
+                'whatsapp' => (string) ($recipient['whatsapp'] ?? ''),
+                'alamat' => (string) ($recipient['alamat'] ?? ''),
+                'catatan' => (string) ($recipient['catatan'] ?? ''),
+            ],
+            'delivery' => [
+                'tanggal' => (string) ($delivery['tanggal'] ?? ''),
+                'slot' => (string) ($delivery['slot'] ?? ''),
+            ],
+            'paymentStatus' => (string) ($data['paymentStatus'] ?? 'menunggu'),
+            'fulfillment' => (string) ($data['fulfillment'] ?? 'baru'),
+            'createdAt' => $this->stringOrNull($data['createdAt'] ?? $data['orderedAt'] ?? null),
+            'updatedAt' => $this->stringOrNull($data['_updatedAt'] ?? $data['updatedAt'] ?? null),
+            'fulfillmentUpdatedAt' => $this->stringOrNull($data['fulfillmentUpdatedAt'] ?? null),
+            'paidAt' => $this->stringOrNull($payment['paidAt'] ?? null),
+            'timeline' => $this->buildOrderTimeline($data),
+        ];
+    }
+
+    /**
+     * Gambar produk terkini untuk item pesanan (berdasarkan slug).
+     * Gambar tidak disimpan di dokumen pesanan, jadi diambil dari katalog.
+     *
+     * @param  array<int|string, mixed>  $items
+     * @return array<string, string>
+     */
+    private function itemImages(array $items): array
+    {
+        $slugs = [];
+
+        foreach ($items as $item) {
+            if (is_array($item) && is_string($item['id'] ?? null) && $item['id'] !== '') {
+                $slugs[] = $item['id'];
+            }
+        }
+
+        if ($slugs === []) {
+            return [];
+        }
+
+        $images = [];
+
+        $products = Product::query()
+            ->whereIn('slug', array_values(array_unique($slugs)))
+            ->get(['slug', 'image']);
+
+        foreach ($products as $product) {
+            $images[(string) $product->slug] = $product->imageUrl();
+        }
+
+        return $images;
+    }
+
+    /**
+     * Susun riwayat status dari data yang benar-benar tersimpan di Firestore.
+     * Waktu tahap lama diambil dari fulfillmentHistory (diisi panel admin).
+     * Bila riwayat lama belum ada, waktu tidak dikarang.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<int, array{key: string, label: string, state: string, at: string|null, note: string|null}>
+     */
+    private function buildOrderTimeline(array $data): array
+    {
+        $paymentStatus = (string) ($data['paymentStatus'] ?? 'menunggu');
+        $fulfillment = (string) ($data['fulfillment'] ?? 'baru');
+        $payment = is_array($data['payment'] ?? null) ? $data['payment'] : [];
+        $history = $this->fulfillmentHistory($data);
+
+        $createdAt = $this->stringOrNull($data['createdAt'] ?? $data['orderedAt'] ?? null);
+        $currentAt = $this->stringOrNull($data['fulfillmentUpdatedAt'] ?? $data['updatedAt'] ?? null);
+
+        $steps = [[
+            'key' => 'dibuat',
+            'label' => 'Pesanan dibuat',
+            'state' => 'done',
+            'at' => $createdAt,
+            'note' => null,
+        ]];
+
+        if ($paymentStatus === 'berhasil') {
+            $steps[] = [
+                'key' => 'dibayar',
+                'label' => 'Pembayaran diterima',
+                'state' => 'done',
+                'at' => $this->stringOrNull($payment['paidAt'] ?? null),
+                'note' => null,
+            ];
+        } elseif ($paymentStatus === 'gagal') {
+            $steps[] = [
+                'key' => 'dibayar',
+                'label' => 'Pembayaran gagal',
+                'state' => 'failed',
+                'at' => $this->stringOrNull($payment['updatedAt'] ?? null),
+                'note' => 'Hubungi penjual untuk membuat pesanan baru.',
+            ];
+        } elseif ($paymentStatus === 'refund') {
+            $steps[] = [
+                'key' => 'dibayar',
+                'label' => 'Pembayaran dikembalikan',
+                'state' => 'failed',
+                'at' => $this->stringOrNull($payment['updatedAt'] ?? null),
+                'note' => 'Dana pesanan telah dikembalikan.',
+            ];
+        } else {
+            $steps[] = [
+                'key' => 'dibayar',
+                'label' => 'Menunggu pembayaran',
+                'state' => 'next',
+                'at' => null,
+                'note' => null,
+            ];
+        }
+
+        if ($fulfillment === 'dibatalkan') {
+            $steps[] = [
+                'key' => 'dibatalkan',
+                'label' => 'Pesanan dibatalkan',
+                'state' => 'failed',
+                'at' => $history['dibatalkan'] ?? $currentAt,
+                'note' => 'Pesanan ini dibatalkan oleh penjual.',
+            ];
+
+            return $steps;
+        }
+
+        $stages = [
+            'diproses' => 'Pesanan diproses',
+            'dikirim' => 'Pesanan dikirim',
+            'selesai' => 'Pesanan selesai',
+        ];
+        $stageKeys = array_keys($stages);
+        $currentIndex = match ($fulfillment) {
+            'diproses' => 0,
+            'dikirim' => 1,
+            'selesai' => 2,
+            default => -1,
+        };
+
+        foreach ($stageKeys as $index => $key) {
+            if ($index <= $currentIndex) {
+                $at = $history[$key] ?? ($index === $currentIndex ? $currentAt : null);
+
+                $steps[] = [
+                    'key' => $key,
+                    'label' => $stages[$key],
+                    'state' => 'done',
+                    'at' => $at,
+                    'note' => $at === null ? 'Waktu perubahan tidak tercatat.' : null,
+                ];
+
+                continue;
+            }
+
+            $steps[] = [
+                'key' => $key,
+                'label' => $stages[$key],
+                'state' => $paymentStatus === 'berhasil' && $index === $currentIndex + 1
+                    ? 'next'
+                    : 'pending',
+                'at' => null,
+                'note' => null,
+            ];
+        }
+
+        return $steps;
+    }
+
+    /**
+     * Peta status pengerjaan -> waktu perubahan (ISO 8601).
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, string>
+     */
+    private function fulfillmentHistory(array $data): array
+    {
+        $history = $data['fulfillmentHistory'] ?? null;
+
+        if (! is_array($history)) {
+            return [];
+        }
+
+        $map = [];
+
+        foreach ($history as $entry) {
+            if (! is_array($entry)) {
+                continue;
+            }
+
+            $status = $entry['status'] ?? null;
+            $at = $entry['at'] ?? null;
+
+            if (is_string($status) && is_string($at) && $status !== '' && $at !== '') {
+                $map[$status] = $at;
+            }
+        }
+
+        return $map;
+    }
+
+    private function isLegacyOrderId(string $order): bool
+    {
+        return preg_match('/^PO-\d{1,6}$/i', $order) === 1;
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     */
+    private function phoneMatchesOrder(array $data, mixed $provided): bool
+    {
+        $recipient = is_array($data['recipient'] ?? null) ? $data['recipient'] : [];
+        $storedPhone = $recipient['whatsapp'] ?? null;
+
+        $provided = $this->normalizePhone(is_string($provided) ? $provided : null);
+        $stored = $this->normalizePhone(is_string($storedPhone) ? $storedPhone : null);
+
+        return $provided !== '' && $stored !== '' && hash_equals($stored, $provided);
+    }
+
+    private function normalizePhone(?string $phone): string
+    {
+        $digits = preg_replace('/\D+/', '', (string) $phone) ?? '';
+
+        if (str_starts_with($digits, '62')) {
+            $digits = '0'.substr($digits, 2);
+        }
+
+        return $digits;
+    }
+
+    private function stringOrNull(mixed $value): ?string
+    {
+        return is_string($value) && $value !== '' ? $value : null;
+    }
 
     /**
      * Hitung ulang item & total dari tabel products (sumber harga resmi).

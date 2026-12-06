@@ -40,7 +40,9 @@ Route::get('/acicu/status', function () {
 */
 Route::post('/acicu/pembayaran/snap', [PaymentController::class, 'snapToken'])->name('acicu.payment.snap');
 Route::post('/acicu/pembayaran/verify', [PaymentController::class, 'verify'])->name('acicu.payment.verify');
-Route::get('/acicu/status/{order}', [PaymentController::class, 'status'])->name('acicu.status.check');
+Route::get('/acicu/status/{order}', [PaymentController::class, 'status'])
+    ->middleware('throttle:120,1')
+    ->name('acicu.status.check');
 Route::post('/midtrans/notification', [PaymentController::class, 'notification'])->name('midtrans.notification');
 
 /*

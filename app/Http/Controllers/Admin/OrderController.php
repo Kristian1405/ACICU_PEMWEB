@@ -9,6 +9,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 /**
  * OrderController (Admin)
@@ -66,13 +67,35 @@ class OrderController extends Controller
         $collection = (string) config('firebase.orders_collection');
 
         try {
-            abort_if($this->firestore->get($collection, $order) === null, 404);
+            $existing = $this->firestore->get($collection, $order);
+            abort_if($existing === null, 404);
 
-            $this->firestore->update($collection, $order, [
+            $previous = (string) ($existing['fulfillment'] ?? 'baru');
+            $changed = $previous !== $data['fulfillment'];
+            $now = now()->toIso8601String();
+
+            $payload = [
                 'fulfillment' => $data['fulfillment'],
-                'updatedAt' => now()->toIso8601String(),
-            ]);
-        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                'updatedAt' => $now,
+            ];
+
+            // Simpan riwayat perubahan agar timeline customer memakai waktu
+            // yang benar-benar terjadi (bukan jadwal yang dikarang).
+            if ($changed) {
+                $history = is_array($existing['fulfillmentHistory'] ?? null)
+                    ? $existing['fulfillmentHistory']
+                    : [];
+                $history[] = [
+                    'status' => $data['fulfillment'],
+                    'at' => $now,
+                ];
+
+                $payload['fulfillmentUpdatedAt'] = $now;
+                $payload['fulfillmentHistory'] = array_slice($history, -20);
+            }
+
+            $this->firestore->update($collection, $order, $payload);
+        } catch (HttpException $e) {
             throw $e;
         } catch (\Throwable $e) {
             return back()->with('error', 'Gagal mengubah status: '.$e->getMessage());

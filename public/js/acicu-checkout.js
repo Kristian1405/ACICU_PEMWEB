@@ -1,7 +1,10 @@
 /* =========================
    FILE: acicu-checkout.js
-   Cart + Pre-Order + Simulasi Pembayaran + Status Pesanan
-   Semua data disimpan di localStorage (browser), BUKAN server.
+   Cart + Pre-Order + Pembayaran + Status Pesanan
+
+   Cart (keranjang) disimpan di localStorage. Status pesanan TIDAK dibaca
+   dari localStorage: halaman status mengambil data aktual dari endpoint
+   /acicu/status/{order} yang membaca Cloud Firestore di server.
    ========================= */
 
 (function () {
@@ -140,9 +143,25 @@
     },
   };
 
+  /* ID pesanan acak yang sulit ditebak (bukan nomor urut 4 digit), agar
+     customer tidak bisa menebak/melihat pesanan milik orang lain. */
   function generateOrderId() {
-    const n = Math.floor(1000 + Math.random() * 9000);
-    return "PO-" + n;
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const bytes = new Uint8Array(10);
+
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+
+    let code = "";
+    for (let i = 0; i < bytes.length; i++) {
+      code += alphabet.charAt(bytes[i] % alphabet.length);
+    }
+    return "PO-" + code;
   }
 
   /* Hitung jadwal persiapan dapur = 2 jam sebelum slot pengantaran */
@@ -534,88 +553,267 @@
   }
 
   /* ---------- Status page ---------- */
-  function initStatus() {
-    const order = Order.current();
+  const FULFILLMENT_META = {
+    baru: { label: "Menunggu Diproses", cls: "pending", icon: "fa-clock" },
+    diproses: { label: "Sedang Diproses", cls: "info", icon: "fa-utensils" },
+    dikirim: { label: "Sedang Dikirim", cls: "info", icon: "fa-truck-fast" },
+    selesai: { label: "Pesanan Selesai", cls: "success", icon: "fa-circle-check" },
+    dibatalkan: { label: "Pesanan Dibatalkan", cls: "failed", icon: "fa-circle-xmark" },
+  };
 
-    if (!order) {
-      const ids = document.getElementById("statusOrderId");
-      if (ids) ids.textContent = "Tidak ada pesanan";
-      const tl = document.getElementById("statusTimeline");
-      if (tl)
-        tl.innerHTML =
-          '<p class="empty-status">Belum ada pesanan simulasi. <a href="/acicu">Mulai dari menu</a>.</p>';
-      const badge = document.getElementById("statusBadgeContainer");
-      if (badge) badge.innerHTML = "";
-      return;
+  const PAYMENT_META = {
+    menunggu: { label: "Menunggu Pembayaran", cls: "pending", icon: "fa-clock" },
+    berhasil: { label: "Pembayaran Berhasil", cls: "success", icon: "fa-circle-check" },
+    gagal: { label: "Pembayaran Gagal", cls: "failed", icon: "fa-circle-xmark" },
+    refund: { label: "Pembayaran Dikembalikan", cls: "info", icon: "fa-rotate-left" },
+  };
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderStatusItems(items) {
+    if (!Array.isArray(items) || items.length === 0) {
+      return '<p class="timeline-note">Tidak ada rincian produk.</p>';
     }
 
+    return items
+      .map(function (item) {
+        const name = escapeHtml(item.name || "Produk");
+        const variant = item.variant
+          ? '<span class="summary-item-variant">' + escapeHtml(item.variant) + "</span>"
+          : "";
+        const qty = Number(item.qty) || 0;
+        const price = Number(item.price) || 0;
+        const image = item.image
+          ? '<img src="' + escapeHtml(item.image) + '" alt="' + name + '" />'
+          : "";
+
+        return (
+          '<div class="summary-item">' +
+          image +
+          '<div class="summary-item-info">' +
+          "<h4>" + name + "</h4>" +
+          variant +
+          '<span class="summary-item-qty">' + qty + " x " + formatRupiah(price) + "</span>" +
+          "</div>" +
+          '<span class="summary-item-line">' + formatRupiah(price * qty) + "</span>" +
+          "</div>"
+        );
+      })
+      .join("");
+  }
+
+  function statusBadge(meta) {
+    return (
+      '<div class="status-badge ' + meta.cls + '">' +
+      '<i class="fa-solid ' + meta.icon + '"></i> ' + escapeHtml(meta.label) +
+      "</div>"
+    );
+  }
+
+  function timelineRowState(step) {
+    const state = ["done", "next", "pending", "failed"].indexOf(step.state) >= 0
+      ? step.state
+      : "pending";
+    const icon = state === "done" ? "check"
+      : state === "failed" ? "xmark"
+      : state === "next" ? "arrow-right"
+      : "circle";
+
+    let description;
+    if (step.at) {
+      description = formatWIB(step.at);
+    } else if (state === "next") {
+      description = "Proses berikutnya";
+    } else if (state === "pending") {
+      description = "Belum diproses";
+    } else if (state === "failed") {
+      description = "Tidak dilanjutkan";
+    } else {
+      description = "Selesai";
+    }
+
+    if (step.note) {
+      description += (description ? " · " : "") + step.note;
+    }
+
+    return (
+      '<div class="timeline-row timeline-row--' + state + '">' +
+      '<span class="timeline-dot"><i class="fa-solid fa-' + icon + '"></i></span>' +
+      '<div class="timeline-content"><strong>' + escapeHtml(step.label || "Status") +
+      "</strong><span>" + escapeHtml(description) + "</span></div>" +
+      "</div>"
+    );
+  }
+
+  function renderStatusTimeline(data) {
+    const tl = document.getElementById("statusTimeline");
+    if (!tl) return;
+
+    const timeline = Array.isArray(data.timeline) ? data.timeline : [];
+    let note = "Riwayat ini mengikuti status pesanan yang tersimpan di server.";
+    if (data.updatedAt) {
+      note += " Terakhir diperbarui " + formatWIB(data.updatedAt) + ".";
+    }
+
+    let html =
+      '<h3><i class="fa-solid fa-clock-rotate-left"></i> Riwayat Pesanan</h3>' +
+      '<p class="timeline-note">' + escapeHtml(note) + "</p>";
+
+    if (timeline.length === 0) {
+      html += '<p class="timeline-note">Belum ada riwayat status.</p>';
+    } else {
+      html += '<div class="timeline-list">';
+      timeline.forEach(function (step) {
+        html += timelineRowState(step);
+      });
+      html += "</div>";
+    }
+
+    tl.innerHTML = html;
+  }
+
+  function renderStatus(data) {
+    const orderId = data.order_id || "-";
+    const recipient = data.recipient || {};
+    const delivery = data.delivery || {};
+
     const idEl = document.getElementById("statusOrderId");
-    if (idEl) idEl.textContent = order.id;
+    if (idEl) idEl.textContent = orderId;
 
     const chatEl = document.getElementById("btnChatOwner");
     if (chatEl && chatEl.dataset.wa) {
-      const msg = "Halo ACICU, saya mau konfirmasi pesanan " + order.id +
-        " atas nama " + ((order.recipient && order.recipient.nama) || "-") + ".";
+      const msg =
+        "Halo ACICU, saya mau konfirmasi pesanan " + orderId +
+        " atas nama " + (recipient.nama || "-") + ".";
       chatEl.href = "https://wa.me/" + chatEl.dataset.wa + "?text=" + encodeURIComponent(msg);
     }
 
     const itemsEl = document.getElementById("statusOrderItems");
-    if (itemsEl) itemsEl.innerHTML = renderItemsHtml(order.items);
+    if (itemsEl) itemsEl.innerHTML = renderStatusItems(data.items);
 
     const totalEl = document.getElementById("statusTotal");
-    if (totalEl) totalEl.textContent = formatRupiah(order.total);
+    if (totalEl) totalEl.textContent = formatRupiah(data.total);
 
     const recipEl = document.getElementById("statusRecipient");
     if (recipEl) {
-      recipEl.innerHTML =
-        "<p><strong>" + order.recipient.nama + "</strong></p>" +
-        "<p>" + order.recipient.whatsapp + "</p>" +
-        "<p>" + order.recipient.alamat + "</p>" +
-        (order.recipient.catatan ? "<p class='note'>Catatan: " + order.recipient.catatan + "</p>" : "");
+      const deliveryParts = [];
+      if (delivery.tanggal) deliveryParts.push(formatTanggalIndo(delivery.tanggal));
+      if (delivery.slot) deliveryParts.push("Slot " + delivery.slot + " WIB");
+
+      let html =
+        "<p><strong>" + escapeHtml(recipient.nama || "-") + "</strong></p>" +
+        "<p>" + escapeHtml(recipient.whatsapp || "-") + "</p>" +
+        "<p>" + escapeHtml(recipient.alamat || "-") + "</p>";
+
+      if (deliveryParts.length) {
+        html +=
+          "<p><i class='fa-solid fa-calendar'></i> " +
+          escapeHtml(deliveryParts.join(" · ")) +
+          "</p>";
+      }
+
+      if (recipient.catatan) {
+        html += "<p class='note'>Catatan: " + escapeHtml(recipient.catatan) + "</p>";
+      }
+
+      recipEl.innerHTML = html;
     }
 
-    /* Badge status pembayaran */
-    const live =
-      window.ACICU_CONFIG &&
-      window.ACICU_CONFIG.midtrans &&
-      window.ACICU_CONFIG.midtrans.clientKey;
     const badgeEl = document.getElementById("statusBadgeContainer");
     if (badgeEl) {
-      let cls = "pending",
-        icon = "fa-clock",
-        text = "Menunggu Pembayaran";
-      if (order.paymentStatus === "berhasil") {
-        cls = "success";
-        icon = "fa-circle-check";
-        text = "Pembayaran Berhasil" + (live ? "" : " (Simulasi)");
-      } else if (order.paymentStatus === "gagal") {
-        cls = "failed";
-        icon = "fa-circle-xmark";
-        text = "Pembayaran Gagal" + (live ? "" : " (Simulasi)");
-      }
-      badgeEl.innerHTML =
-        '<div class="status-badge ' + cls + '">' +
-        '<i class="fa-solid ' + icon + '"></i> ' + text +
-        "</div>";
+      const fulfillment = FULFILLMENT_META[data.fulfillment] || FULFILLMENT_META.baru;
+      const payment = PAYMENT_META[data.paymentStatus] || PAYMENT_META.menunggu;
+      badgeEl.innerHTML = statusBadge(fulfillment) + statusBadge(payment);
     }
 
-    /* Timeline rencana (bukan status operasional nyata) */
+    renderStatusTimeline(data);
+  }
+
+  function renderStatusLoading() {
     const tl = document.getElementById("statusTimeline");
     if (tl) {
-      const orderedAt = formatWIB(order.orderedAt);
-      const deliveryDate = formatTanggalIndo(order.delivery.tanggal);
       tl.innerHTML =
-        '<h3><i class="fa-solid fa-calendar-days"></i> Jadwal Rencana Simulasi</h3>' +
-        '<p class="timeline-note">' +
-        "Ini estimasi jadwal, bukan status operasional dapur. Dapur tidak benar-benar " +
-        "memproses pesanan karena belum ada backend." +
-        "</p>" +
-        '<div class="timeline-list">' +
-        timelineRow("check", "Pesanan dibuat (simulasi)", orderedAt) +
-        timelineRow("list", "Persiapan dapur dijadwalkan", order.kitchenSchedule + " WIB (" + deliveryDate + ")") +
-        timelineRow("truck", "Slot pengantaran", order.delivery.slot + " WIB (" + deliveryDate + ")") +
+        '<h3><i class="fa-solid fa-clock-rotate-left"></i> Riwayat Pesanan</h3>' +
+        '<div class="status-empty">' +
+        '<i class="fa-solid fa-spinner fa-spin"></i>' +
+        "<strong>Memuat status pesanan...</strong>" +
+        "<span>Mengambil data terbaru dari server.</span>" +
         "</div>";
     }
+  }
+
+  function renderStatusEmpty() {
+    const idEl = document.getElementById("statusOrderId");
+    if (idEl) idEl.textContent = "-";
+
+    const badgeEl = document.getElementById("statusBadgeContainer");
+    if (badgeEl) badgeEl.innerHTML = "";
+
+    const tl = document.getElementById("statusTimeline");
+    if (tl) {
+      tl.innerHTML =
+        '<h3><i class="fa-solid fa-clock-rotate-left"></i> Riwayat Pesanan</h3>' +
+        '<div class="status-empty">' +
+        '<i class="fa-regular fa-clipboard"></i>' +
+        "<strong>Belum ada pesanan untuk ditampilkan</strong>" +
+        "<span>Pesanan yang baru dibuat akan muncul di halaman ini.</span>" +
+        '<a href="/acicu">Mulai dari menu</a>' +
+        "</div>";
+    }
+  }
+
+  function renderStatusError(orderId, error) {
+    const idEl = document.getElementById("statusOrderId");
+    if (idEl) idEl.textContent = orderId || "-";
+
+    const badgeEl = document.getElementById("statusBadgeContainer");
+    if (badgeEl) badgeEl.innerHTML = "";
+
+    let title = "Status pesanan gagal dimuat";
+    let message = "Periksa koneksi internet lalu muat ulang halaman ini.";
+
+    if (error && error.status === 404) {
+      title = "Pesanan tidak ditemukan";
+      message =
+        "Pastikan halaman ini dibuka dari perangkat yang sama setelah melakukan pemesanan.";
+    } else if (error && error.status === 503) {
+      title = "Layanan status pesanan belum tersedia";
+      message = "Silakan coba lagi beberapa saat lagi.";
+    }
+
+    const tl = document.getElementById("statusTimeline");
+    if (tl) {
+      tl.innerHTML =
+        '<h3><i class="fa-solid fa-clock-rotate-left"></i> Riwayat Pesanan</h3>' +
+        '<div class="status-empty">' +
+        '<i class="fa-solid fa-triangle-exclamation"></i>' +
+        "<strong>" + escapeHtml(title) + "</strong>" +
+        "<span>" + escapeHtml(message) + "</span>" +
+        "</div>";
+    }
+  }
+
+  function initStatus() {
+    const cfg = window.ACICU_CONFIG || {};
+    const params = new URLSearchParams(window.location.search);
+    const queryId = (params.get("order") || "").trim();
+    const saved = Order.current();
+    const orderId = queryId || (saved && saved.id ? String(saved.id) : "");
+    const savedPhone =
+      saved &&
+      saved.id &&
+      String(saved.id) === orderId &&
+      saved.recipient &&
+      saved.recipient.whatsapp
+        ? String(saved.recipient.whatsapp)
+        : "";
 
     const btnNew = document.getElementById("btnNewOrder");
     if (btnNew) {
@@ -626,29 +824,87 @@
       });
     }
 
-    /* Sinkronkan status terbaru dari server (Firestore) bila tersedia. */
-    const cfg = window.ACICU_CONFIG || {};
-    if (cfg.endpoints && cfg.endpoints.status && order.id) {
-      const url = cfg.endpoints.status.replace("__ORDER_ID__", encodeURIComponent(order.id));
-      fetch(url, { headers: { Accept: "application/json" } })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (data && data.paymentStatus && data.paymentStatus !== order.paymentStatus) {
-            order.paymentStatus = data.paymentStatus;
-            Order.save(order);
-            window.location.reload();
-          }
-        })
-        .catch(() => {});
+    if (!orderId) {
+      renderStatusEmpty();
+      return;
     }
-  }
 
-  function timelineRow(icon, title, time) {
-    return (
-      '<div class="timeline-row">' +
-      '<span class="timeline-dot"><i class="fa-solid fa-' + icon + '"></i></span>' +
-      '<div class="timeline-content"><strong>' + title + "</strong><span>" + time + "</span></div>" +
-      "</div>"
+    /* Simpan ID pesanan pada URL agar halaman tetap bisa dimuat ulang
+       walau penyimpanan browser dibersihkan. */
+    if (!queryId && window.history && typeof window.history.replaceState === "function") {
+      const shareUrl = new URL(window.location.href);
+      shareUrl.searchParams.set("order", orderId);
+      window.history.replaceState({}, "", shareUrl.toString());
+    }
+
+    const idEl = document.getElementById("statusOrderId");
+    if (idEl) idEl.textContent = orderId;
+    renderStatusLoading();
+
+    const statusUrl =
+      cfg.endpoints && cfg.endpoints.status
+        ? cfg.endpoints.status.replace("__ORDER_ID__", encodeURIComponent(orderId))
+        : "/acicu/status/" + encodeURIComponent(orderId);
+
+    let hasRendered = false;
+
+    function load(isInitial) {
+      if (!isInitial && document.hidden) return;
+
+      const headers = { Accept: "application/json" };
+      if (savedPhone) headers["X-Order-Phone"] = savedPhone;
+
+      fetch(statusUrl, {
+        headers: headers,
+        cache: "no-store",
+      })
+        .then(function (response) {
+          return response
+            .json()
+            .catch(function () {
+              return {};
+            })
+            .then(function (data) {
+              return { response: response, data: data };
+            });
+        })
+        .then(function (result) {
+          if (!result.response.ok) {
+            const error = new Error(
+              (result.data && result.data.message) || "Gagal memuat status pesanan."
+            );
+            error.status = result.response.status;
+            throw error;
+          }
+
+          renderStatus(result.data || {});
+          hasRendered = true;
+        })
+        .catch(function (error) {
+          /* Saat polling, pertahankan data terakhir bila gangguan sementara. */
+          if (!hasRendered) {
+            renderStatusError(orderId, error);
+          }
+        });
+    }
+
+    load(true);
+
+    /* Sinkronisasi berkala dengan status yang disimpan admin. */
+    const timer = window.setInterval(function () {
+      load(false);
+    }, 15000);
+
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) load(false);
+    });
+
+    window.addEventListener(
+      "pagehide",
+      function () {
+        window.clearInterval(timer);
+      },
+      { once: true }
     );
   }
 
